@@ -86,7 +86,7 @@ class WebSocketHandler(geventwebsocket.handler.WebSocketHandler):
         except (KeyError, IndexError, ValueError, SignatureError):
             app.metrics.counter("conn.rejected.bad_namespace").increment()
             self.start_response("403 Forbidden", [])
-            return ["Forbidden"]
+            return [b"Forbidden"]
 
         self.environ["signature_validated"] = True
 
