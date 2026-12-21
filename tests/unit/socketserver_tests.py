@@ -23,7 +23,6 @@ class SocketServerTests(unittest.TestCase):
             metrics=Mock(),
             dispatcher=Mock(),
             secrets=secrets,
-            error_reporter=None,
             ping_interval=1,
             admin_auth='test-auth',
             conn_shed_rate=5,
@@ -90,3 +89,74 @@ class SocketServerTests(unittest.TestCase):
         ]
         gevent_patch.assert_has_calls(calls)
 
+
+
+class ReportErrorTests(unittest.TestCase):
+    """report_error sends the request's method, path and a few headers,
+    never its query string (the signed token) or cookies."""
+
+    def environ(self):
+        return {
+            "REQUEST_METHOD": "GET",
+            "PATH_INFO": "/websocket",
+            "QUERY_STRING": "m=secret-signature&e=123",
+            "HTTP_HOST": "ws.example.com",
+            "HTTP_USER_AGENT": "test",
+            "HTTP_COOKIE": "session=secret",
+            "HTTP_AUTHORIZATION": "Basic secret",
+        }
+
+    def test_what_is_sent(self):
+        from reddit_service_websockets import socketserver
+        scope = Mock()
+        new_scope = Mock()
+        new_scope.return_value.__enter__ = Mock(return_value=scope)
+        new_scope.return_value.__exit__ = Mock(return_value=False)
+        with patch.object(socketserver.sentry_sdk, "new_scope", new_scope), \
+                patch.object(socketserver.sentry_sdk,
+                             "capture_exception") as capture:
+            try:
+                raise KeyError("boom")
+            except KeyError as e:
+                socketserver.report_error(self.environ())
+                capture.assert_called_once_with(e)
+        name, context = scope.set_context.call_args[0]
+        self.assertEqual(name, "request")
+        self.assertEqual(context, {
+            "method": "GET",
+            "url": "/websocket",
+            "headers": {"Host": "ws.example.com", "User-Agent": "test"},
+        })
+        self.assertNotIn("secret", repr(scope.mock_calls))
+
+    def test_the_error_is_still_raised(self):
+        secrets = SecretsStore("example_secrets.json")
+        server = SocketServer(
+            metrics=Mock(), dispatcher=Mock(), secrets=secrets,
+            ping_interval=1, admin_auth="test-auth", conn_shed_rate=5)
+        with patch.object(server, "_handle_request",
+                          side_effect=KeyError("boom")), \
+                patch("reddit_service_websockets.socketserver.report_error"
+                      ) as report:
+            with self.assertRaises(KeyError):
+                server(self.environ(), Mock())
+        report.assert_called_once()
+
+    def test_frame_variables_are_dropped(self):
+        from reddit_service_websockets import socketserver
+        event = {"exception": {"values": [{"stacktrace": {"frames": [
+            {"function": "__call__", "vars": {"environ": self.environ()}},
+            {"function": "_handle_request"},
+        ]}}]}}
+        cleaned = socketserver._without_frame_variables(event, {})
+        self.assertNotIn("secret", repr(cleaned))
+        self.assertEqual(
+            [f["function"] for f in
+             cleaned["exception"]["values"][0]["stacktrace"]["frames"]],
+            ["__call__", "_handle_request"])
+
+    def test_reporting_never_raises(self):
+        from reddit_service_websockets import socketserver
+        with patch.object(socketserver.sentry_sdk, "new_scope",
+                          side_effect=RuntimeError("no sentry")):
+            socketserver.report_error(self.environ())

@@ -44,40 +44,18 @@ def make_app(raw_config):
 
     metrics_client = metrics_client_from_config(raw_config)
 
-    # Configure error reporting / observability using Baseplate's
-    # `configure_observers()` and surface the configured error reporter
-    # if one is present on the Baseplate instance.
-    error_reporter = None
+    # metrics, logging and, with sentry.dsn set, Sentry (the socket
+    # server's errors go to it through sentry_sdk, socketserver.report_error)
     bp = Baseplate(raw_config)
     try:
         bp.configure_observers()
-        error_reporter = getattr(bp, "error_reporter", None)
-        if error_reporter is None:
-            observers = getattr(bp, "observers", None)
-            if observers is not None:
-                # Try mapping-like access first, but guard against
-                # unexpected types that may raise AttributeError.
-                try:
-                    error_reporter = observers.get("error_reporter")  # type: ignore[attr-defined]
-                except Exception:
-                    # Fallback: iterate and pick the first observer that
-                    # exposes a `report_exception` method.
-                    try:
-                        for o in observers:
-                            if getattr(o, "report_exception", None) is not None:
-                                error_reporter = o
-                                break
-                    except TypeError:
-                        # Not iterable; give up and leave error_reporter as None.
-                        error_reporter = None
     except Exception:
         import warnings
 
         warnings.warn(
-            "Baseplate.configure_observers() failed; no error reporter configured",
+            "Baseplate.configure_observers() failed; errors aren't reported",
             RuntimeWarning,
         )
-        error_reporter = None
 
     secrets = secrets_store_from_config(raw_config)
 
@@ -91,7 +69,6 @@ def make_app(raw_config):
         metrics=metrics_client,
         dispatcher=dispatcher,
         secrets=secrets,
-        error_reporter=error_reporter,
         ping_interval=cfg.web.ping_interval,
         admin_auth=cfg.web.admin_auth,
         conn_shed_rate=cfg.web.conn_shed_rate,

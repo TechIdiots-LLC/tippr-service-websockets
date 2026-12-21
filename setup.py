@@ -12,5 +12,7 @@ setup(
         "amqp>=5,<6",
         "baseplate",
         "manhole",
+        # error reports, when sentry.dsn is set
+        "sentry-sdk",
     ],
 )
