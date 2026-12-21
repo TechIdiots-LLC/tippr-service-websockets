@@ -5,16 +5,51 @@ import urllib.parse
 import gevent
 import geventwebsocket
 import geventwebsocket.handler
+import sentry_sdk
 from geventwebsocket.websocket import WebSocket
 
 from baseplate.lib.crypto import validate_signature, SignatureError
-from raven.utils.wsgi import get_current_url, get_headers, get_environ
 
 from .patched_websocket import read_frame as patched_read_frame
 from .patched_websocket import send_raw_frame
 
 
 LOG = logging.getLogger(__name__)
+
+# the request headers an error report carries (not cookies or credentials)
+REPORTED_HEADERS = ("HTTP_HOST", "HTTP_USER_AGENT", "HTTP_ORIGIN",
+                    "HTTP_ACCEPT_LANGUAGE", "HTTP_UPGRADE")
+
+
+def _without_frame_variables(event, hint):
+    """The stack frames' variables hold the whole WSGI environ (cookies and
+    the signed token): never sent, whatever baseplate set up."""
+    for exception in (event.get("exception") or {}).get("values") or ():
+        for frame in (exception.get("stacktrace") or {}).get("frames") or ():
+            frame.pop("vars", None)
+    return event
+
+
+def report_error(environ):
+    """Send the error being handled to Sentry, with the request's method,
+    path and a few headers; not its query string, which holds the socket's
+    signed token, its cookies or the stack's variables. Does nothing unless
+    Sentry is set up (sentry.dsn, which baseplate's configure_observers
+    reads), and never raises."""
+    try:
+        with sentry_sdk.new_scope() as scope:
+            scope.add_event_processor(_without_frame_variables)
+            scope.set_context("request", {
+                "method": environ.get("REQUEST_METHOD"),
+                "url": environ.get("PATH_INFO"),
+                "headers": {
+                    key[5:].replace("_", "-").title(): environ[key]
+                    for key in REPORTED_HEADERS if key in environ
+                },
+            })
+            sentry_sdk.capture_exception(sys.exc_info()[1])
+    except Exception:
+        LOG.exception("couldn't report an error to Sentry")
 
 
 WebSocket.read_frame = patched_read_frame
@@ -117,7 +152,6 @@ class SocketServer(object):
     def __init__(self, metrics,
                  dispatcher,
                  secrets,
-                 error_reporter,
                  ping_interval,
                  admin_auth,
                  conn_shed_rate,
@@ -125,7 +159,6 @@ class SocketServer(object):
         self.metrics = metrics
         self.dispatcher = dispatcher
         self.secrets = secrets
-        self.error_reporter = error_reporter
         self.ping_interval = ping_interval
         self.admin_auth = admin_auth
         self.shed_rate_per_sec = conn_shed_rate
@@ -139,16 +172,7 @@ class SocketServer(object):
         except (KeyboardInterrupt, SystemExit):
             raise
         except:
-            if self.error_reporter:
-                self.error_reporter.http_context({
-                    'method': environ.get('REQUEST_METHOD'),
-                    'url': get_current_url(environ, strip_querystring=True),
-                    'query_string': environ.get('QUERY_STRING'),
-                    'headers': dict(get_headers(environ)),
-                    'env': dict(get_environ(environ)),
-                })
-                self.error_reporter.captureException()
-                self.error_reporter.context.clear()
+            report_error(environ)
             raise
 
     def _handle_request(self, environ, start_response):
